@@ -469,10 +469,11 @@ function FormContent({ clickSource }: { clickSource: string }) {
               <button
                 className={formStyles.submit}
                 type="button"
-                disabled={!isFormValid || loading}
+                // 오피스에 주말 상담인지 묻는 동안(최대 6초)은 잠깐 막는다 — 평일 칸 · 주말 칸 어느 쪽으로 보낼지 정해진 뒤 제출(Opus 5.5 리뷰)
+                disabled={!isFormValid || loading || slotReady === null}
                 onClick={handleSubmit}
               >
-                {loading ? "처리 중..." : !legacy && method === "ai" ? "신청하고 AI 상담 시작" : !legacy && method === "call" ? "전화 상담 신청하기" : "제출하기"}
+                {loading ? "처리 중..." : slotReady === null ? "확인 중..." : !legacy && method === "ai" ? "신청하고 AI 상담 시작" : !legacy && method === "call" ? "전화 상담 신청하기" : "제출하기"}
               </button>
             </div>
           </motion.div>
