@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readReservation, reserveAtOffice, signReserveToken, type OfficeReserveResult } from '@/lib/office-consult';
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { sendConsultationEmail } from '@/lib/email';
 import { sendAlimtalk, sendAdminNewInquiryAlimtalk } from '@/lib/kakao';
@@ -35,42 +36,8 @@ async function formatClickSourceFromDB(clickSource: string | null): Promise<stri
 // Vercel Serverless 함수 타임아웃 설정 (초 단위)
 export const maxDuration = 90;
 
-// GET: 상담 신청 목록 조회
-export async function GET() {
-  try {
-    // 환경 변수 확인
-    if (
-      !process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      !process.env.SUPABASE_SERVICE_ROLE_KEY
-    ) {
-      return NextResponse.json(
-        { error: 'Supabase configuration missing' },
-        { status: 500 }
-      );
-    }
-
-    const { data, error } = await supabaseAdmin
-      .from('hakjeom_consultations')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      console.error('Error fetching consultations:', error);
-      return NextResponse.json(
-        { error: 'Failed to fetch consultations' },
-        { status: 500 }
-      );
-    }
-
-    return NextResponse.json(data || []);
-  } catch (error) {
-    console.error('Error reading consultations:', error);
-    return NextResponse.json(
-      { error: 'Failed to fetch consultations' },
-      { status: 500 }
-    );
-  }
-}
+// 2026-12-10: 목록 조회(GET) · 수정(PATCH) · 삭제(DELETE)는 지웠다 — 로그인 없이 열려 문의 전체를 받아 가거나 고칠 수 있었다.
+//   옛 /admin 화면만 쓰던 것이라 화면과 함께 지움. 문의 관리는 오피스 문의 DB 에서 한다. 이 주소는 신청(POST)만 받는다.
 
 // POST: 상담 신청 저장
 export async function POST(request: NextRequest) {
@@ -87,7 +54,11 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { name, contact, education, hope_course, reason, click_source, is_manual_entry, residence, memo, counsel_check, status, subject_cost, manager, fast_consultation, preferred_times, consult_time_memo, event_id, fbp, fbc, event_source_url, click_key, marketingAgreed } = body;
+    const { name, contact, education, hope_course, reason, click_source, residence, fast_consultation, preferred_times, consult_time_memo, event_id, fbp, fbc, event_source_url, click_key, marketingAgreed } = body;
+    // 2026-12-10: 관리 화면을 지웠으니 직원용 칸(수동 입력 · 메모 · 상담 체크 · 상태 · 과목비 · 담당자)은 받지 않는다 —
+    //   아무나 담당자 · 「등록완료」를 채운 가짜 문의를 넣어 알림 없이 숨길 수 있었다(Opus 5.5 리뷰). 담당자 · 상태는 오피스가 정한다.
+    const is_manual_entry = false;
+    const memo = null, counsel_check = null, status = null, subject_cost = null, manager = null;
 
     // [선택] 광고성 정보 수신 동의 — 참일 때만 동의 시각을 남긴다 (정보통신망법 제50조 사전 동의 근거)
     const marketingAgreedBool = marketingAgreed === true;
@@ -178,6 +149,16 @@ export async function POST(request: NextRequest) {
         { error: 'Failed to save consultation' },
         { status: 500 }
       );
+    }
+
+    // 상담 예약(2026-12-10 주말 상담) — 고객이 시간 칸을 골랐으면 오피스에 예약을 넣는다.
+    //   방금 저장한 이 문의(id · 같은 번호)에 붙인다. 실패해도 신청은 성공 — 완료 화면에서 표식(reserveToken)으로 다시 고른다.
+    let reservation: OfficeReserveResult | null = null;
+    const slotPick = is_manual_entry ? null : readReservation(body.reservation);
+    const reserveToken = !is_manual_entry && data?.id ? signReserveToken(Number(data.id), String(contact)) : null;
+    if (slotPick && data?.id) {
+      reservation = await reserveAtOffice({ consultationId: Number(data.id), contact: String(contact), ...slotPick, source: String(click_source || '바로소셜') });
+      if (!reservation.ok) console.warn('[CONSULT] 예약 실패:', reservation.message);
     }
 
     // 엔비티 AdiSON 포스트백 발송 (click_key 있는 리워드 유입만, 번호당 1회, 실패해도 상담 신청은 성공 처리, 재시도 없음)
@@ -400,195 +381,13 @@ export async function POST(request: NextRequest) {
     }
 
     return NextResponse.json(
-      { message: 'Consultation request submitted successfully', data },
+      { message: 'Consultation request submitted successfully', data, reservation, reserveToken },
       { status: 201 }
     );
   } catch (error) {
     console.error('Error saving consultation:', error);
     return NextResponse.json(
       { error: 'Failed to save consultation' },
-      { status: 500 }
-    );
-  }
-}
-
-// PATCH: 상담 완료 상태 업데이트
-export async function PATCH(request: NextRequest) {
-  try {
-    // 환경 변수 확인
-    if (
-      !process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      !process.env.SUPABASE_SERVICE_ROLE_KEY
-    ) {
-      return NextResponse.json(
-        { error: 'Supabase configuration missing' },
-        { status: 500 }
-      );
-    }
-
-    const body = await request.json();
-    const { id, is_completed, notes, status, memo, name, contact, education, reason, click_source, subject_cost, manager, residence, counsel_check } = body;
-
-    if (!id) {
-      return NextResponse.json({ error: 'ID is required' }, { status: 400 });
-    }
-
-    // 업데이트할 필드 구성
-    const updateData: {
-      is_completed?: boolean;
-      notes?: string;
-      status?: 'pending' | 'in_progress' | 'completed';
-      memo?: string;
-      name?: string;
-      contact?: string;
-      education?: string | null;
-      reason?: string | null;
-      click_source?: string | null;
-      subject_cost?: number | null;
-      manager?: string | null;
-      residence?: string | null;
-      counsel_check?: string | null;
-    } = {};
-
-    if (typeof is_completed === 'boolean') {
-      updateData.is_completed = is_completed;
-    }
-
-    if (status !== undefined) {
-      updateData.status = status;
-      // status가 있으면 is_completed도 함께 업데이트
-      if (status === 'completed') {
-        updateData.is_completed = true;
-      } else if (status === 'pending') {
-        updateData.is_completed = false;
-      }
-    }
-
-    if (notes !== undefined) {
-      updateData.notes = notes;
-    }
-
-    if (memo !== undefined) {
-      updateData.memo = memo;
-    }
-
-    // 기본 정보 수정
-    if (name !== undefined) {
-      updateData.name = name;
-    }
-
-    if (contact !== undefined) {
-      updateData.contact = contact;
-    }
-
-    if (education !== undefined) {
-      updateData.education = education || null;
-    }
-
-    if (reason !== undefined) {
-      updateData.reason = reason || null;
-    }
-
-    if (click_source !== undefined) {
-      updateData.click_source = click_source || null;
-    }
-
-    if (subject_cost !== undefined) {
-      updateData.subject_cost = subject_cost ? parseInt(String(subject_cost).replace(/,/g, '')) || null : null;
-    }
-
-    if (manager !== undefined) {
-      updateData.manager = manager || null;
-    }
-    if (residence !== undefined) {
-      updateData.residence = residence || null;
-    }
-
-    if (counsel_check !== undefined) {
-      updateData.counsel_check = counsel_check || null;
-    }
-
-    if (Object.keys(updateData).length === 0) {
-      return NextResponse.json(
-        { error: 'At least one field is required for update' },
-        { status: 400 }
-      );
-    }
-
-    const { data, error } = await supabaseAdmin
-      .from('hakjeom_consultations')
-      .update(updateData)
-      .eq('id', id)
-      .select()
-      .single();
-
-    if (error) {
-      console.error('Error updating completion status:', error);
-      return NextResponse.json(
-        { error: 'Failed to update completion status' },
-        { status: 500 }
-      );
-    }
-
-    return NextResponse.json({
-      message: 'Completion status updated successfully',
-      data,
-    });
-  } catch (error) {
-    console.error('Error updating completion status:', error);
-    return NextResponse.json(
-      { error: 'Failed to update completion status' },
-      { status: 500 }
-    );
-  }
-}
-
-// DELETE: 상담 신청 삭제
-export async function DELETE(request: NextRequest) {
-  try {
-    // 환경 변수 확인
-    if (
-      !process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      !process.env.SUPABASE_SERVICE_ROLE_KEY
-    ) {
-      return NextResponse.json(
-        { error: 'Supabase configuration missing' },
-        { status: 500 }
-      );
-    }
-
-    const body = await request.json();
-    const { ids } = body;
-
-    if (!ids || !Array.isArray(ids) || ids.length === 0) {
-      return NextResponse.json(
-        { error: 'IDs array is required' },
-        { status: 400 }
-      );
-    }
-
-    const { data, error } = await supabaseAdmin
-      .from('hakjeom_consultations')
-      .delete()
-      .in('id', ids)
-      .select();
-
-    if (error) {
-      console.error('Error deleting consultations:', error);
-      return NextResponse.json(
-        { error: 'Failed to delete consultations' },
-        { status: 500 }
-      );
-    }
-
-    return NextResponse.json({
-      message: 'Consultations deleted successfully',
-      data,
-    });
-  } catch (error) {
-    console.error('Error deleting consultations:', error);
-    return NextResponse.json(
-      { error: 'Failed to delete consultations' },
       { status: 500 }
     );
   }

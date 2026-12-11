@@ -7,6 +7,9 @@ import { readClickKeyFromSearch } from "@/lib/click-key";
 import { motion, AnimatePresence } from "framer-motion";
 import styles from "../stepflow.module.css";
 import formStyles from "./form.module.css";
+import ConsultSlotPicker, { ANY_SLOT_MEMO, requestInstantCall, type ConsultMethod, type SlotChoice } from "../components/ConsultSlotPicker";
+import ConsultReservePanel from "../components/ConsultReservePanel";
+import ConsultChatLauncher from "../components/ConsultChatLauncher";
 
 const formatClickSource = (
   utmSource: string,
@@ -150,9 +153,17 @@ function FormContent({ clickSource }: { clickSource: string }) {
   // 2026-11-25 동의를 개인정보처리방침 하나로 통합(그 안에 「개인정보 수집 · 이용 동의」 — 홍보 · 광고성 정보 제공 목적 포함, 이사님 지시) —
   // 따로 받던 광고성 정보 수신 동의는 이 동의에 들어가므로, 신청하면 광고 수신 동의(marketingAgreed)도 함께 기록한다
   const marketingAgreed = privacyAgreed;
-  const [fastConsult, setFastConsult] = useState(false);
-  const [preferredTimes, setPreferredTimes] = useState<string[]>([]);
-  const [consultTimeMemo, setConsultTimeMemo] = useState("");
+  // 상담 예약(2026-12-10 주말 상담) — 예전 「빠른 상담 · 상담 선호 시간 · 시간 메모」 자리. 고르지 않아도 신청된다
+  const [slot, setSlot] = useState<SlotChoice | null>(null);
+  const [slotReady, setSlotReady] = useState(false);
+  // 상담 방법 세 갈래(2026-12-11 영업팀) — 평일 상담 예약 · 즉시 채팅 상담(AI) · 즉시 통화 상담(주말). 고르지 않아도 신청된다
+  const [method, setMethod] = useState<ConsultMethod | null>(null);
+  const [submittedMethod, setSubmittedMethod] = useState<ConsultMethod | null>(null);
+  const [doneNote, setDoneNote] = useState("");
+  // 신청과 함께 넣은 예약이 실패했을 때 — 완료 화면에서 예약만 다시 고른다(신청을 다시 내지 않게)
+  const [retry, setRetry] = useState<{ token: string; message: string } | null>(null);
+  // 완료 화면의 「AI 채팅으로 바로 상담」 — 신청 응답의 서명 표식 (2026-12-10 주말 상담 2단계)
+  const [chatToken, setChatToken] = useState("");
 
   const formatContact = (value: string) => {
     const cleaned = value.replace(/[^0-9]/g, "");
@@ -173,6 +184,8 @@ function FormContent({ clickSource }: { clickSource: string }) {
   };
 
   const handleSubmit = async () => {
+    // 예약 칸은 「평일 상담 예약」일 때만(세 갈래가 안 보이면 method 는 비어 있고 칸만 보인다)
+    const useSlot = method === "ai" || method === "call" ? null : slot;
     setLoading(true);
     try {
       const getCookie = (n: string) =>
@@ -190,9 +203,9 @@ function FormContent({ clickSource }: { clickSource: string }) {
           education: formData.education,
           hope_course: formData.hope_course,
           reason: formData.reason,
-          fast_consultation: fastConsult,
-          preferred_times: preferredTimes,
-          consult_time_memo: consultTimeMemo || null,
+          reservation: useSlot && !useSlot.any ? { day: useSlot.day, hour: useSlot.hour } : null,
+          // 「시간 상관없음」 — 예약 없이 상담 희망 시간 칸에 남긴다(오피스 문의 DB 에 보인다, 2026-12-11)
+          consult_time_memo: useSlot?.any ? ANY_SLOT_MEMO : undefined,
           marketingAgreed,
           // 오피스 문의 DB 가 앞 토막을 대분류로 쓰므로 접두어 없이 그대로 보낸다 (기존 메인 폼과 동일)
           click_source: clickSource,
@@ -209,6 +222,24 @@ function FormContent({ clickSource }: { clickSource: string }) {
       if (!response.ok) {
         const errorData = await response.json();
         throw new Error(errorData.error || "저장에 실패했습니다.");
+      }
+      // 예약 결과 — 실패해도 신청은 접수됐다. 실패면 완료 화면에서 예약만 다시 고르게 한다
+      const saved = (await response.json().catch(() => ({}))) as {
+        reservation?: { ok: boolean; message?: string } | null;
+        reserveToken?: string | null;
+      };
+      setChatToken(saved.reserveToken ?? "");
+      setSubmittedMethod(method);
+      if (method === "call") {
+        const r = await requestInstantCall(saved.reserveToken ?? "");
+        setDoneNote(r.ok ? "주말 상담 담당자가 곧 전화드릴게요." : `${r.message ?? ""}`.trim() || "담당자가 확인 후 연락드릴게요.");
+      }
+      if (useSlot?.any) setDoneNote("편하신 시간에 담당자가 연락드릴게요.");
+      if (useSlot && !useSlot.any && saved.reservation) {
+        const msg = saved.reservation.message ?? "예약하지 못했어요.";
+        if (saved.reservation.ok) setDoneNote(`${useSlot.label}에 연락드릴게요.`);
+        else if (saved.reserveToken) setRetry({ token: saved.reserveToken, message: msg });
+        else setDoneNote(`${msg}\n신청은 접수되었고 담당자가 연락드릴게요.`);
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -344,35 +375,41 @@ function FormContent({ clickSource }: { clickSource: string }) {
               </div>
             </div>
 
-            <div className={formStyles.fastSection}>
-              <label className={formStyles.checkRow}>
-                <span><strong>빠른 상담을 원합니다.</strong></span>
-                <input type="checkbox" checked={fastConsult} onChange={(e) => setFastConsult(e.target.checked)} />
-              </label>
-              <p className={formStyles.helpText}>영업시간 9:00~18:00 사이 연락 드립니다.</p>
-            </div>
-
-            <div className={formStyles.timeSection}>
-              <p className={formStyles.label}>상담이 편하신 시간대를 알려주세요.</p>
-              <p className={formStyles.timeLabel}>상담 선호 시간</p>
-              <p className={formStyles.hint}>복수선택 가능</p>
-              <div className={formStyles.timeOptions}>
-                {["9:00~12:30", "13:30~15:00", "15:00~18:00"].map((time) => {
-                  const selected = preferredTimes.includes(time);
-                  return <button type="button" key={time} aria-pressed={selected} className={`${formStyles.timeOption} ${selected ? formStyles.timeSelected : ""}`} onClick={() => setPreferredTimes((previous) => selected ? previous.filter((value) => value !== time) : [...previous, time])}>{time}</button>;
-                })}
-              </div>
-            </div>
-
-            <div className={formStyles.memoSection}>
-              <label htmlFor="form-time-memo" className={formStyles.memoLabel}>상담 시간 관련 메모</label>
-              <p className={formStyles.helpText}>편하신 요일, 시간 관련 메모를 남겨주시면 최대한 맞춰서 연락드려요.</p>
-              <div className={formStyles.memoInputWrap}>
-                <input id="form-time-memo" type="text" maxLength={25} className={formStyles.memoInput} placeholder="월/수/금 오전, 화/목 오후 선호" value={consultTimeMemo} aria-describedby="form-time-memo-count" onChange={(e) => setConsultTimeMemo(e.target.value)} />
-                <span id="form-time-memo-count" className={`${formStyles.memoCounter} ${consultTimeMemo.length >= 25 ? formStyles.memoCounterLimit : ""}`}>
-                  {consultTimeMemo.length}/25
-                </span>
-              </div>
+            <div className={`${formStyles.timeSection} ${slotReady ? "" : formStyles.slotHidden}`}>
+              <p className={formStyles.label}>상담 받을 시간을 골라 주세요.</p>
+              <p className={formStyles.hint}>선택 · 고르지 않으셔도 담당자가 연락드려요.</p>
+              <ConsultSlotPicker
+                value={slot}
+                onChange={(v) => {
+                  setSlot(v);
+                  if (v) setMethod("reserve");
+                }}
+                onReady={setSlotReady}
+                methods
+                method={method}
+                onMethodChange={(m) => {
+                  setMethod(m);
+                  if (m !== "reserve") setSlot(null);
+                }}
+                classes={{
+                  methodRow: formStyles.methodRow,
+                  methodChip: formStyles.methodChip,
+                  methodChipSel: formStyles.methodChipSel,
+                  methodTitle: formStyles.methodTitle,
+                  methodDesc: formStyles.methodDesc,
+                  wrap: formStyles.slotWrap,
+                  dayRow: formStyles.slotDays,
+                  dayChip: formStyles.slotDay,
+                  dayChipSel: formStyles.slotDaySel,
+                  hourGrid: formStyles.slotHours,
+                  hourChip: `${formStyles.timeOption} ${formStyles.slotHour}`,
+                  hourChipSel: formStyles.timeSelected,
+                  hourChipOff: formStyles.slotOff,
+                  left: formStyles.slotLeft,
+                  anyChip: formStyles.slotAny,
+                  note: formStyles.slotNote,
+                }}
+              />
             </div>
 
             <div className={formStyles.consentSection}>
@@ -389,7 +426,7 @@ function FormContent({ clickSource }: { clickSource: string }) {
                 disabled={!isFormValid || loading}
                 onClick={handleSubmit}
               >
-                {loading ? "처리 중..." : "제출하기"}
+                {loading ? "처리 중..." : method === "ai" ? "신청하고 AI 상담 시작" : method === "call" ? "전화 상담 신청하기" : "제출하기"}
               </button>
             </div>
           </motion.div>
@@ -415,6 +452,53 @@ function FormContent({ clickSource }: { clickSource: string }) {
             <h1 className={styles.title}>
               신청이 완료되었습니다.{"\n"}곧 연락드리겠습니다.
             </h1>
+            {doneNote && <p className={formStyles.doneNote}>{doneNote}</p>}
+            {retry && (
+              <ConsultReservePanel
+                token={retry.token}
+                title="다른 상담 시간을 골라 주세요"
+                initialError={retry.message}
+                classes={{
+                  box: formStyles.retryBox,
+                  hidden: formStyles.slotHidden,
+                  title: formStyles.label,
+                  titleHint: formStyles.hint,
+                  button: formStyles.retryButton,
+                  error: formStyles.retryError,
+                  done: formStyles.doneNote,
+                  wrap: formStyles.slotWrap,
+                  dayRow: formStyles.slotDays,
+                  dayChip: formStyles.slotDay,
+                  dayChipSel: formStyles.slotDaySel,
+                  hourGrid: formStyles.slotHours,
+                  hourChip: `${formStyles.timeOption} ${formStyles.slotHour}`,
+                  hourChipSel: formStyles.timeSelected,
+                  hourChipOff: formStyles.slotOff,
+                  left: formStyles.slotLeft,
+                  anyChip: formStyles.slotAny,
+                }}
+              />
+            )}
+            {chatToken && submittedMethod !== "call" && submittedMethod !== "reserve" && (
+              <ConsultChatLauncher
+                token={chatToken}
+                autoOpen={submittedMethod === "ai"}
+                classes={{
+                  box: formStyles.chatBox,
+                  hidden: formStyles.slotHidden,
+                  title: formStyles.chatTitle,
+                  desc: formStyles.chatDesc,
+                  button: formStyles.retryButton,
+                  error: formStyles.retryError,
+                  overlay: formStyles.chatOverlay,
+                  sheet: formStyles.chatSheet,
+                  sheetHead: formStyles.chatHead,
+                  sheetTitle: formStyles.chatSheetTitle,
+                  close: formStyles.chatClose,
+                  frame: formStyles.chatFrame,
+                }}
+              />
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -449,7 +533,7 @@ function FormContent({ clickSource }: { clickSource: string }) {
                 <p className={styles.modalPrivacyItem}>
                   <strong>2. 수집 및 이용하는 개인정보 항목</strong><br />
                   필수 - 이름, 연락처(휴대전화번호), 최종학력, 희망과정, 취득사유<br />
-                  선택 - 빠른 상담 여부, 상담 선호 시간, 상담 시간 메모
+                  선택 - 상담 예약 일시, AI 상담 및 대화 기록
                 </p>
                 <p className={styles.modalPrivacyItem}>
                   <strong>3. 동의 거부 권리</strong><br />
